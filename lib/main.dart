@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 const kBg = Color(0xFF0B0E11);
 const kCard = Color(0xFF181A20);
@@ -46,6 +47,29 @@ class Position {
   Position(this.symbol, this.futures, this.isLong, this.byBot, this.entry,
       this.margin, this.leverage, this.tp, this.sl);
 
+  Map<String, dynamic> toJson() => {
+        'symbol': symbol,
+        'futures': futures,
+        'isLong': isLong,
+        'byBot': byBot,
+        'entry': entry,
+        'margin': margin,
+        'leverage': leverage,
+        'tp': tp,
+        'sl': sl,
+      };
+
+  static Position fromJson(Map<String, dynamic> j) => Position(
+      j['symbol'],
+      j['futures'],
+      j['isLong'],
+      j['byBot'],
+      (j['entry'] as num).toDouble(),
+      (j['margin'] as num).toDouble(),
+      j['leverage'],
+      (j['tp'] as num).toDouble(),
+      (j['sl'] as num).toDouble());
+
   double movePercent(double price) =>
       (price - entry) / entry * 100 * (isLong ? 1 : -1);
   double pnl(double price) =>
@@ -67,6 +91,8 @@ class _HomeState extends State<Home> {
   String symbol = 'BTCUSDT';
   String interval = '15m';
   List<Candle> candles = [];
+  int visible = 60; // عدد الشموع الظاهرة
+  double scroll = 0; // عدد الشموع المسحوبة للخلف
   final Map<String, double> prices = {};
   double change24h = 0;
   String? error;
@@ -93,8 +119,42 @@ class _HomeState extends State<Home> {
   @override
   void initState() {
     super.initState();
+    start();
+  }
+
+  SharedPreferences? store;
+
+  // تحميل الرصيد والصفقات المحفوظة قبل بدء التحديث
+  Future<void> start() async {
+    try {
+      store = await SharedPreferences.getInstance();
+      final text = store!.getString('state');
+      if (text != null) {
+        final data = jsonDecode(text) as Map<String, dynamic>;
+        final saved = (data['positions'] as List)
+            .map((j) => Position.fromJson(j as Map<String, dynamic>))
+            .toList();
+        balance = (data['balance'] as num).toDouble();
+        positions.addAll(saved);
+        logs.addAll(List<String>.from(data['logs']));
+      }
+    } catch (e) {
+      log('تعذر تحميل البيانات المحفوظة');
+    }
+    if (!mounted) return;
+    setState(() {});
     refresh();
     timer = Timer.periodic(const Duration(seconds: 5), (_) => refresh());
+  }
+
+  void save() {
+    store?.setString(
+        'state',
+        jsonEncode({
+          'balance': balance,
+          'positions': positions.map((p) => p.toJson()).toList(),
+          'logs': logs,
+        }));
   }
 
   @override
@@ -128,7 +188,7 @@ class _HomeState extends State<Home> {
     final sym = symbol;
     try {
       final rows = await getJson('/api/v3/klines',
-          {'symbol': sym, 'interval': interval, 'limit': '100'}) as List;
+          {'symbol': sym, 'interval': interval, 'limit': '1000'}) as List;
       final ticker = await getJson('/api/v3/ticker/24hr', {'symbol': sym});
       final others = <String, double>{};
       for (final s in positions.map((p) => p.symbol).toSet()) {
@@ -202,6 +262,7 @@ class _HomeState extends State<Home> {
           Position(symbol, futures, isLong, byBot, price, amount,
               futures ? leverage : 1, tp, sl));
       log('${byBot ? 'البوت: ' : ''}${isLong ? 'شراء' : 'بيع'} $symbol بسعر $price');
+      save();
     });
   }
 
@@ -212,6 +273,7 @@ class _HomeState extends State<Home> {
     balance += p.margin + result;
     positions.remove(p);
     log('$reason: ${p.symbol} النتيجة ${result.toStringAsFixed(2)} USDT');
+    save();
   }
 
   void checkExits() {
@@ -257,6 +319,7 @@ class _HomeState extends State<Home> {
       interval = newInterval ?? interval;
       tab = newTab ?? tab;
       candles = [];
+      scroll = 0;
       if (botKey != null) {
         botKey = null;
         log('تم إيقاف البوت بسبب تغيير السوق أو الزوج أو الإطار');
@@ -342,10 +405,23 @@ class _HomeState extends State<Home> {
             height: 280,
             child: candles.isEmpty
                 ? const Center(child: CircularProgressIndicator())
-                : CustomPaint(
-                    size: Size.infinite,
-                    painter: ChartPainter(
-                        candles.sublist(max(0, candles.length - 60)))),
+                : chart(),
+          ),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              IconButton(
+                  icon: const Icon(Icons.zoom_out),
+                  onPressed: () =>
+                      setState(() => visible = min(150, visible + 20))),
+              IconButton(
+                  icon: const Icon(Icons.zoom_in),
+                  onPressed: () =>
+                      setState(() => visible = max(20, visible - 20))),
+              TextButton(
+                  onPressed: () => setState(() => scroll = 0),
+                  child: const Text('آخر سعر')),
+            ],
           ),
           const SizedBox(height: 12),
           card(Column(children: [
@@ -445,6 +521,27 @@ class _HomeState extends State<Home> {
     );
   }
 
+  Widget chart() {
+    return LayoutBuilder(builder: (context, box) {
+      final count = min(visible, candles.length);
+      final maxScroll = (candles.length - count).toDouble();
+      final offset = min(scroll, maxScroll).round();
+      final end = candles.length - offset;
+      return GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        // السحب لليمين يعرض الشموع الأقدم
+        onHorizontalDragUpdate: (d) => setState(() {
+          final step = (box.maxWidth - 64) / count;
+          scroll = (scroll + d.delta.dx / step).clamp(0.0, maxScroll).toDouble();
+        }),
+        child: CustomPaint(
+          size: Size(box.maxWidth, box.maxHeight),
+          painter: ChartPainter(candles.sublist(end - count, end), offset == 0),
+        ),
+      );
+    });
+  }
+
   Widget positionTile(Position p) {
     final price = prices[p.symbol] ?? p.entry;
     final result = p.pnl(price);
@@ -498,66 +595,4 @@ class _HomeState extends State<Home> {
           shape:
               RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
         ),
-        child: Text(text, style: const TextStyle(fontWeight: FontWeight.bold)),
-      );
-}
-
-class ChartPainter extends CustomPainter {
-  final List<Candle> data;
-  ChartPainter(this.data);
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    const axis = 64.0;
-    final width = size.width - axis;
-    final priceHeight = size.height * 0.78;
-    final hi = data.map((c) => c.high).reduce(max);
-    final lo = data.map((c) => c.low).reduce(min);
-    final range = hi == lo ? 1.0 : hi - lo;
-    final maxVol = max(data.map((c) => c.volume).reduce(max), 1e-9);
-    double y(double p) => 8 + (hi - p) / range * (priceHeight - 16);
-
-    void label(String text, double top, Color color) {
-      final tp = TextPainter(
-        text: TextSpan(text: text, style: TextStyle(color: color, fontSize: 10)),
-        textDirection: TextDirection.ltr,
-      )..layout(maxWidth: axis);
-      tp.paint(canvas, Offset(width + 4, top - tp.height / 2));
-    }
-
-    final grid = Paint()..color = Colors.white10;
-    final decimals = hi < 10 ? 4 : 2;
-    for (var i = 0; i <= 4; i++) {
-      final p = hi - range * i / 4;
-      canvas.drawLine(Offset(0, y(p)), Offset(width, y(p)), grid);
-      label(p.toStringAsFixed(decimals), y(p), kGrey);
-    }
-
-    final step = width / data.length;
-    for (var i = 0; i < data.length; i++) {
-      final c = data[i];
-      final color = c.close >= c.open ? kGreen : kRed;
-      final x = step * i + step / 2;
-      final paint = Paint()..color = color;
-      canvas.drawLine(Offset(x, y(c.high)), Offset(x, y(c.low)), paint);
-      final top = y(max(c.open, c.close));
-      final bottom = max(y(min(c.open, c.close)), top + 1);
-      canvas.drawRect(
-          Rect.fromLTRB(x - step * 0.35, top, x + step * 0.35, bottom), paint);
-      final volTop =
-          size.height - c.volume / maxVol * (size.height - priceHeight - 4);
-      canvas.drawRect(
-          Rect.fromLTRB(x - step * 0.35, volTop, x + step * 0.35, size.height),
-          Paint()..color = color.withValues(alpha: 0.4));
-    }
-
-    final last = data.last;
-    final lastColor = last.close >= last.open ? kGreen : kRed;
-    canvas.drawLine(Offset(0, y(last.close)), Offset(width, y(last.close)),
-        Paint()..color = lastColor.withValues(alpha: 0.6));
-    label(last.close.toStringAsFixed(decimals), y(last.close), lastColor);
-  }
-
-  @override
-  bool shouldRepaint(ChartPainter old) => old.data != data;
-}
+        child: Text(text, style: const TextStyle(fontWeight: FontWeight.
