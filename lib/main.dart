@@ -595,4 +595,79 @@ class _HomeState extends State<Home> {
           shape:
               RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
         ),
-        child: Text(text, style: const TextStyle(fontWeight: FontWeight.
+        child: Text(
+            text, style: const TextStyle(fontWeight: FontWeight.bold)),
+      );
+}
+
+class ChartPainter extends CustomPainter {
+  final List<Candle> data;
+  final bool showLastPrice;
+
+  ChartPainter(this.data, this.showLastPrice);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (data.isEmpty) return;
+
+    const axis = 64.0;
+    final width = size.width - axis;
+    final priceHeight = size.height * 0.78;
+    final hi = data.map((c) => c.high).reduce(max);
+    final lo = data.map((c) => c.low).reduce(min);
+    final range = hi == lo ? 1.0 : hi - lo;
+    final maxVol = max(data.map((c) => c.volume).reduce(max), 1e-9);
+    double y(double price) => 8 + (hi - price) / range * (priceHeight - 16);
+
+    void label(String text, double top, Color color) {
+      final painter = TextPainter(
+        text: TextSpan(
+            text: text, style: TextStyle(color: color, fontSize: 10)),
+        textDirection: TextDirection.ltr,
+      )..layout(maxWidth: axis);
+      painter.paint(canvas, Offset(width + 4, top - painter.height / 2));
+    }
+
+    final grid = Paint()..color = Colors.white10;
+    final decimals = hi < 10 ? 4 : 2;
+    for (var i = 0; i <= 4; i++) {
+      final price = hi - range * i / 4;
+      canvas.drawLine(Offset(0, y(price)), Offset(width, y(price)), grid);
+      label(price.toStringAsFixed(decimals), y(price), kGrey);
+    }
+
+    final step = width / data.length;
+    for (var i = 0; i < data.length; i++) {
+      final candle = data[i];
+      final color = candle.close >= candle.open ? kGreen : kRed;
+      final x = step * i + step / 2;
+      final paint = Paint()..color = color;
+      canvas.drawLine(
+          Offset(x, y(candle.high)), Offset(x, y(candle.low)), paint);
+      final top = y(max(candle.open, candle.close));
+      final bottom = max(y(min(candle.open, candle.close)), top + 1);
+      canvas.drawRect(
+          Rect.fromLTRB(x - step * 0.35, top, x + step * 0.35, bottom), paint);
+      final volumeTop = size.height -
+          candle.volume / maxVol * (size.height - priceHeight - 4);
+      canvas.drawRect(
+          Rect.fromLTRB(
+              x - step * 0.35, volumeTop, x + step * 0.35, size.height),
+          Paint()..color = color.withValues(alpha: 0.4));
+    }
+
+    if (showLastPrice) {
+      final last = data.last;
+      final lastColor = last.close >= last.open ? kGreen : kRed;
+      canvas.drawLine(
+          Offset(0, y(last.close)),
+          Offset(width, y(last.close)),
+          Paint()..color = lastColor.withValues(alpha: 0.6));
+      label(last.close.toStringAsFixed(decimals), y(last.close), lastColor);
+    }
+  }
+
+  @override
+  bool shouldRepaint(ChartPainter old) =>
+      old.data != data || old.showLastPrice != showLastPrice;
+}
